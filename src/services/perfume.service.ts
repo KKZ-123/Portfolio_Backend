@@ -1,11 +1,20 @@
 import { PerfumeRepository } from '../repositories/perfume.repository';
 import { BrandRepository } from '../repositories/brand.repository';
+import { pool } from '../config/db';
 import {
   Perfume,
   CreatePerfumeDto,
   PerfumeType,
   PerfumeGender,
   PerfumeStatus,
+  PerfumePaginationQuery,
+  PaginatedPerfumeResult,
+  PerfumeOpenBottle,
+  PerfumeDecantPrice,
+  RegisterDecantDto,
+  DecantRegistrationResult,
+  PerfumeOpenBottleStatus,
+  PerfumeDecantPriceStatus,
 } from '../types/perfume.types';
 import { AppError } from '../utils/appError';
 import { Service, Inject } from 'typedi';
@@ -24,6 +33,36 @@ export class PerfumeService {
 
   async getAllPerfumes(): Promise<Perfume[]> {
     return this.perfumeRepo.findAll();
+  }
+
+  async getPerfumes(query: PerfumePaginationQuery = {}): Promise<PaginatedPerfumeResult> {
+    const pageNum = Number(query.currPage ?? query.page) || 1;
+    const limitNum = Number(query.pageSize ?? query.limit) || 10;
+    const page = Math.max(1, pageNum);
+    const limit = Math.max(1, Math.min(100, limitNum));
+    const search = query.search ? String(query.search).trim() : undefined;
+
+    const { items, total } = await this.perfumeRepo.findWithPagination({
+      page,
+      limit,
+      search,
+    });
+
+    const totalPages = Math.ceil(total / limit) || 1;
+
+    return {
+      items,
+      pagination: {
+        total,
+        currPage: page,
+        pageSize: limit,
+        page,
+        limit,
+        totalPages,
+        hasNextPage: page < totalPages,
+        hasPrevPage: page > 1,
+      },
+    };
   }
 
   async getPerfumeBySyskey(syskey: string): Promise<Perfume> {
@@ -189,6 +228,297 @@ export class PerfumeService {
       }
       throw error;
     }
+  }
+
+  async registerDecant(dto: RegisterDecantDto, createdBy?: string): Promise<DecantRegistrationResult> {
+    if (!dto || typeof dto !== 'object') {
+      throw new AppError('Request body is required', 400);
+    }
+
+    // 1. Identify Perfume
+    const rawId = (dto as any).perfume_id ?? (dto as any).perfumeId;
+    const rawSyskey = (dto as any).perfume_syskey ?? (dto as any).perfumeSyskey ?? (dto as any).syskey;
+
+    if (rawId === undefined && rawSyskey === undefined) {
+      throw new AppError('perfume_id or perfume_syskey is required to register decant', 400);
+    }
+
+    let perfume: Perfume | null = null;
+    const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+    if (rawId !== undefined && rawId !== null && String(rawId).trim() !== '') {
+      const idStr = String(rawId).trim();
+      // If client passed a UUID string in perfume_id (e.g. "7b0a8806-2ee9-43c7-9c98-1dcaec9e4cf0")
+      if (UUID_REGEX.test(idStr)) {
+        perfume = await this.perfumeRepo.findBySyskey(idStr);
+      } else {
+        const parsedId = Number(idStr);
+        if (isNaN(parsedId) || !Number.isInteger(parsedId) || parsedId <= 0) {
+          throw new AppError('perfume_id must be a valid positive integer (autoid) or a valid UUID (syskey)', 400);
+        }
+        perfume = await this.perfumeRepo.findByAutoid(parsedId);
+      }
+    } else if (rawSyskey !== undefined && rawSyskey !== null && String(rawSyskey).trim() !== '') {
+      const syskeyStr = String(rawSyskey).trim();
+      perfume = await this.perfumeRepo.findBySyskey(syskeyStr);
+    } else {
+      throw new AppError('perfume_id or perfume_syskey must not be empty', 400);
+    }
+
+    if (!perfume) {
+      throw new AppError(`Perfume not found for decant registration with identifier '${rawId || rawSyskey}'`, 404);
+    }
+
+    // 2. Validate and prepare Open Bottle details
+    const bottleDto = dto.bottle || {};
+    const rawCode = (bottleDto.code || dto.code || '').trim();
+    if (rawCode && rawCode.length > 50) {
+      throw new AppError('Open bottle code must not exceed 50 characters', 400);
+    }
+
+    const initialMl = Number(bottleDto.initial_ml ?? dto.initial_ml ?? perfume.size_ml);
+    if (isNaN(initialMl) || initialMl <= 0) {
+      throw new AppError('initial_ml must be a positive number greater than 0', 400);
+    }
+
+    const openedDate = bottleDto.opened_date || dto.opened_date || undefined;
+
+    // 3. Validate Decant Prices
+    const rawPrices = dto.prices || dto.decant_prices || [];
+    if (!Array.isArray(rawPrices)) {
+      throw new AppError('prices must be an array of decant price configurations', 400);
+    }
+
+    const seenSizes = new Set<number>();
+    const validatedPrices: {
+      size_ml: number;
+      sell_price: number;
+      container_cost: number;
+      status: PerfumeDecantPriceStatus;
+      qty: number;
+    }[] = [];
+
+    for (const p of rawPrices) {
+      if (!p || typeof p !== 'object') {
+        throw new AppError('Each decant price item must be a valid object', 400);
+      }
+
+      const sizeMl = Number(p.size_ml);
+      if (isNaN(sizeMl) || sizeMl <= 0) {
+        throw new AppError('Decant size_ml must be a number greater than 0', 400);
+      }
+      if (sizeMl > initialMl) {
+        throw new AppError(`Decant size_ml (${sizeMl}ml) cannot exceed bottle initial_ml (${initialMl}ml)`, 400);
+      }
+      if (seenSizes.has(sizeMl)) {
+        throw new AppError(`Duplicate decant price for size ${sizeMl}ml specified in request`, 400);
+      }
+      seenSizes.add(sizeMl);
+
+      const sellPrice = Number(p.sell_price);
+      if (isNaN(sellPrice) || sellPrice < 0) {
+        throw new AppError(`Decant sell_price for size ${sizeMl}ml must be a non-negative number`, 400);
+      }
+
+      const containerCost = p.container_cost !== undefined ? Number(p.container_cost) : 0;
+      if (isNaN(containerCost) || containerCost < 0) {
+        throw new AppError(`container_cost for size ${sizeMl}ml must be a non-negative number`, 400);
+      }
+
+      const priceStatus = (p.status || 'ACTIVE').toUpperCase();
+      if (!['ACTIVE', 'INACTIVE'].includes(priceStatus)) {
+        throw new AppError(`Decant price status for size ${sizeMl}ml must be ACTIVE or INACTIVE`, 400);
+      }
+
+      const qty = p.qty !== undefined && !isNaN(Number(p.qty)) && Number(p.qty) > 0 ? Number(p.qty) : 1;
+
+      validatedPrices.push({
+        size_ml: sizeMl,
+        sell_price: sellPrice,
+        container_cost: containerCost,
+        status: priceStatus as PerfumeDecantPriceStatus,
+        qty,
+      });
+    }
+
+    // 4. Calculate balance_ml: balance_ml = initial_ml - prices[i].size_ml
+    const totalDecantedMl = validatedPrices.reduce((sum, p) => sum + (p.size_ml * p.qty), 0);
+    let balanceMl: number;
+    if (bottleDto.balance_ml !== undefined || dto.balance_ml !== undefined) {
+      balanceMl = Number(bottleDto.balance_ml ?? dto.balance_ml);
+    } else {
+      balanceMl = Number((initialMl - totalDecantedMl).toFixed(1));
+    }
+
+    if (isNaN(balanceMl) || balanceMl < 0 || balanceMl > initialMl) {
+      throw new AppError(
+        `Calculated balance_ml (${balanceMl}ml) is invalid. Total decant size (${totalDecantedMl}ml) cannot exceed initial_ml (${initialMl}ml)`,
+        400
+      );
+    }
+
+    // Determine bottle status based on balance_ml
+    let status: PerfumeOpenBottleStatus;
+    if (balanceMl === 0) {
+      status = 'EMPTY';
+    } else {
+      const rawStatus = (bottleDto.status || dto.status || 'OPENED').toUpperCase();
+      status = ['OPENED', 'EMPTY'].includes(rawStatus) ? (rawStatus as PerfumeOpenBottleStatus) : 'OPENED';
+    }
+
+    // 5. Validate stock if deduct_stock requested
+    if (dto.deduct_stock) {
+      if (perfume.qty < 1) {
+        throw new AppError(`Insufficient stock for perfume '${perfume.name}' to open a bottle (current qty: ${perfume.qty})`, 400);
+      }
+    }
+
+    const userIdentifier = createdBy || dto.createdby || null;
+
+    // 6. Atomic Transaction: create/update open bottle & upsert decant prices
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      // Deduct inventory stock if requested
+      if (dto.deduct_stock) {
+        await this.perfumeRepo.decrementPerfumeQty(perfume.autoid, 1, client);
+        perfume.qty -= 1;
+      }
+
+      let openBottle: PerfumeOpenBottle;
+      let bottleCode = rawCode;
+
+      if (bottleCode) {
+        const existingBottle = await this.perfumeRepo.findOpenBottleByCode(bottleCode, client);
+        if (existingBottle) {
+          // If bottle already exists, deduct decanted volume and update balance_ml in perfume_openbottle
+          const newBalance = Math.max(0, Number((existingBottle.balance_ml - totalDecantedMl).toFixed(1)));
+          openBottle = await this.perfumeRepo.updateOpenBottle(
+            existingBottle.autoid,
+            {
+              balance_ml: newBalance,
+              status: newBalance === 0 ? 'EMPTY' : existingBottle.status,
+              modifiedby: userIdentifier,
+            },
+            client
+          );
+        } else {
+          // New bottle with specified code
+          openBottle = await this.perfumeRepo.createOpenBottle(
+            {
+              perfume_id: perfume.syskey,
+              code: bottleCode,
+              initial_ml: initialMl,
+              balance_ml: balanceMl,
+              status,
+              opened_date: openedDate,
+              createdby: userIdentifier,
+            },
+            client
+          );
+        }
+      } else {
+        // Auto-generate code and create open bottle with calculated balance_ml
+        bottleCode = await this.perfumeRepo.getNextOpenBottleCode(perfume.syskey, perfume.code, client);
+        openBottle = await this.perfumeRepo.createOpenBottle(
+          {
+            perfume_id: perfume.syskey,
+            code: bottleCode,
+            initial_ml: initialMl,
+            balance_ml: balanceMl,
+            status,
+            opened_date: openedDate,
+            createdby: userIdentifier,
+          },
+          client
+        );
+      }
+
+      // Insert/Upsert Decant Prices (using syskey varchar(200) for perfume_id)
+      const savedPrices: PerfumeDecantPrice[] = [];
+      for (const priceConfig of validatedPrices) {
+        const savedPrice = await this.perfumeRepo.upsertDecantPrice(
+          {
+            perfume_id: perfume.syskey,
+            size_ml: priceConfig.size_ml,
+            sell_price: priceConfig.sell_price,
+            container_cost: priceConfig.container_cost,
+            status: priceConfig.status,
+            createdby: userIdentifier,
+          },
+          client
+        );
+        savedPrices.push(savedPrice);
+      }
+
+      await client.query('COMMIT');
+
+      return {
+        perfume,
+        open_bottle: {
+          ...openBottle,
+          perfume_syskey: perfume.syskey,
+        },
+        decant_prices: savedPrices.map((p) => ({
+          ...p,
+          perfume_syskey: perfume.syskey,
+        })),
+      };
+    } catch (error: any) {
+      await client.query('ROLLBACK');
+      if (error instanceof AppError) {
+        throw error;
+      }
+      if (error?.code === '23505') {
+        throw new AppError(`Duplicate entry constraint violated: ${error.detail || error.message}`, 409);
+      }
+      if (error?.code === '23514') {
+        throw new AppError(`Validation failed on database constraints: ${error.detail || error.message}`, 400);
+      }
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async getDecantInfoByPerfume(perfumeIdentifier: string | number): Promise<{
+    perfume: Perfume;
+    open_bottles: PerfumeOpenBottle[];
+    decant_prices: PerfumeDecantPrice[];
+  }> {
+    let perfume: Perfume | null = null;
+    const str = String(perfumeIdentifier).trim();
+    const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+    if (UUID_REGEX.test(str)) {
+      perfume = await this.perfumeRepo.findBySyskey(str);
+    } else if (!isNaN(Number(str))) {
+      perfume = await this.perfumeRepo.findByAutoid(Number(str));
+    } else {
+      perfume = await this.perfumeRepo.findByCode(str);
+    }
+
+    if (!perfume) {
+      throw new AppError(`Perfume not found with identifier: ${perfumeIdentifier}`, 404);
+    }
+
+    const [openBottles, decantPrices] = await Promise.all([
+      this.perfumeRepo.findOpenBottlesByPerfumeId(perfume.syskey),
+      this.perfumeRepo.findDecantPricesByPerfumeId(perfume.syskey),
+    ]);
+
+    return {
+      perfume,
+      open_bottles: openBottles.map((b) => ({
+        ...b,
+        perfume_syskey: perfume.syskey,
+      })),
+      decant_prices: decantPrices.map((p) => ({
+        ...p,
+        perfume_syskey: perfume.syskey,
+      })),
+    };
   }
 }
 

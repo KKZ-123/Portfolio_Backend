@@ -66,12 +66,30 @@ export function createControllerRouter(controllerClass: any): Router {
   const instance = Container.get<any>(controllerClass);
   const routes: RouteDefinition[] = Reflect.getMetadata(ROUTE_METADATA_KEY, controllerClass) || [];
 
-  // Sort routes so static paths (like /login) are registered before parameterized paths (like /:id)
+  // Sort routes so static paths (like /login, /decant/register) are registered before parameterized paths (like /:id)
+  // and more specific parameterized paths (/decant/:id) are registered before generic root parameterized paths (/:syskey)
   const sortedRoutes = [...routes].sort((a, b) => {
+    const aSegments = a.path.split('/').filter(Boolean);
+    const bSegments = b.path.split('/').filter(Boolean);
     const aHasParam = a.path.includes(':');
     const bHasParam = b.path.includes(':');
+
+    // 1. Static paths before parameterized paths
     if (aHasParam && !bHasParam) return 1;
     if (!aHasParam && bHasParam) return -1;
+
+    // 2. Paths with more segments first (e.g. /decant/:id before /:syskey)
+    if (aSegments.length !== bSegments.length) {
+      return bSegments.length - aSegments.length;
+    }
+
+    // 3. For equal segments, earlier param index comes later (e.g. /decant/:id comes before /:id/decant)
+    const aFirstParamIndex = aSegments.findIndex((s) => s.startsWith(':'));
+    const bFirstParamIndex = bSegments.findIndex((s) => s.startsWith(':'));
+    if (aFirstParamIndex !== bFirstParamIndex) {
+      return bFirstParamIndex - aFirstParamIndex;
+    }
+
     return 0;
   });
 

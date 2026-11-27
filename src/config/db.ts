@@ -126,6 +126,58 @@ export async function initDatabase(retries = 3, delayMs = 3000): Promise<void> {
       );
     `);
     console.log('✅ Perfume table schema verified & synced successfully.');
+
+    // Create perfume_openbottle table if it does not exist
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS perfume_openbottle (
+        autoid        BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        perfume_id    VARCHAR(200)  NOT NULL,
+        code          VARCHAR(50)   NOT NULL UNIQUE,
+        initial_ml    NUMERIC(10,1) NOT NULL,
+        balance_ml    NUMERIC(10,1) NOT NULL,
+        status        VARCHAR(10)   NOT NULL DEFAULT 'OPENED',
+        opened_date   DATE          NOT NULL DEFAULT CURRENT_DATE,
+        createdby     VARCHAR(50),
+        createddate   TIMESTAMP     NOT NULL DEFAULT (now() AT TIME ZONE 'Asia/Yangon'),
+        modifiedby    VARCHAR(50),
+        modifieddate  TIMESTAMP,
+
+        CONSTRAINT ck_openbottle_initial  CHECK (initial_ml > 0),
+        CONSTRAINT ck_openbottle_balance  CHECK (balance_ml >= 0 AND balance_ml <= initial_ml),
+        CONSTRAINT ck_openbottle_status   CHECK (status IN ('OPENED', 'EMPTY'))
+      );
+    `);
+    console.log('✅ Perfume openbottle table schema verified & synced successfully.');
+
+    // Create perfume_decantprice table if it does not exist
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS perfume_decantprice (
+        autoid          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        perfume_id      VARCHAR(200)  NOT NULL,
+        size_ml         NUMERIC(10,1) NOT NULL,
+        sell_price      NUMERIC(10,2) NOT NULL,
+        container_cost  NUMERIC(10,2) NOT NULL DEFAULT 0,
+        status          VARCHAR(10)   NOT NULL DEFAULT 'ACTIVE',
+        createdby       VARCHAR(50),
+        createddate     TIMESTAMP     NOT NULL DEFAULT (now() AT TIME ZONE 'Asia/Yangon'),
+        modifiedby      VARCHAR(50),
+        modifieddate    TIMESTAMP,
+
+        CONSTRAINT ck_decantprice_size   CHECK (size_ml > 0),
+        CONSTRAINT ck_decantprice_price  CHECK (sell_price >= 0),
+        CONSTRAINT ck_decantprice_cost   CHECK (container_cost >= 0),
+        CONSTRAINT ck_decantprice_status CHECK (status IN ('ACTIVE', 'INACTIVE')),
+        CONSTRAINT uq_decantprice_perfume_size UNIQUE (perfume_id, size_ml)
+      );
+    `);
+    console.log('✅ Perfume decantprice table schema verified & synced successfully.');
+
+    // Ensure unique index exists on (perfume_id, size_ml) even if table was created previously without constraint
+    await client.query(`
+      CREATE UNIQUE INDEX IF NOT EXISTS uq_decantprice_perfume_size 
+      ON perfume_decantprice (perfume_id, size_ml);
+    `);
+    console.log('✅ Perfume decantprice unique index verified & synced successfully.');
   } catch (error) {
     console.error('❌ Database connection/initialization error:', error);
     throw error;
